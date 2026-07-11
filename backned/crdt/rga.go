@@ -71,11 +71,12 @@ type Node struct {
 
 // Attrs holds formatting attributes for a range of text.
 type Attrs struct {
-	Bold    bool   `json:"bold,omitempty"`
-	Italic  bool   `json:"italic,omitempty"`
-	Code    bool   `json:"code,omitempty"`
-	Heading int    `json:"heading,omitempty"` // 0=none, 1=H1, 2=H2
-	List    bool   `json:"list,omitempty"`
+	Bold      bool   `json:"bold,omitempty"`
+	Italic    bool   `json:"italic,omitempty"`
+	Code      bool   `json:"code,omitempty"`
+	Heading   int    `json:"heading,omitempty"`
+	List      bool   `json:"list,omitempty"`
+	BlockType string `json:"blockType,omitempty"`
 }
 
 // AttrOp is an attribute change stamped with the author's (Clock, Site).

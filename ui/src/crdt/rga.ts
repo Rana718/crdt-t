@@ -1,19 +1,12 @@
 /**
  * RGA (Replicated Growable Array) CRDT — client-side TypeScript implementation.
  *
- * This mirrors the Go backend implementation exactly so both sides can
- * exchange ops and converge to identical document states.
+ * Mirrors the Go backend implementation exactly so both sides exchange ops
+ * and converge to identical document states.
  *
- * Algorithm summary
- * -----------------
- * Every character is a Node with a unique ID = { site: string, clock: number }.
- * Total order: higher clock → placed later; ties broken by site descending
- * (lexicographic). This order is globally deterministic, making concurrent
- * inserts at the same position resolve to the same sequence on every replica.
- *
- * Insertions carry a "leftId" — the ID of the node immediately to their left.
- * Deletions tombstone the node (keeping the ID stable for future causal ops).
- * Formatting uses LWW (last-writer-wins) keyed by (clock, site) on each node.
+ * Total order: higher clock wins; ties broken by site lexicographic descending.
+ * This is deterministic on every replica → concurrent inserts always resolve
+ * to the same sequence (commutativity + associativity by construction).
  */
 
 // ---- ID ---------------------------------------------------------------
@@ -41,8 +34,9 @@ export interface Attrs {
   bold?: boolean;
   italic?: boolean;
   code?: boolean;
-  heading?: number; // 0 = none, 1 = H1, 2 = H2
-  list?: boolean;
+  heading?: number; // kept for Go interop
+  list?: boolean;   // kept for Go interop
+  blockType?: string; // "heading-1" | "heading-2" | "list-item" — stored on \n terminators
 }
 
 // ---- Node -------------------------------------------------------------
@@ -93,15 +87,9 @@ export class RGA {
 
   apply(op: Op): void {
     switch (op.type) {
-      case "insert":
-        this.applyInsert(op);
-        break;
-      case "delete":
-        this.applyDelete(op);
-        break;
-      case "format":
-        this.applyFormat(op);
-        break;
+      case "insert": this.applyInsert(op); break;
+      case "delete": this.applyDelete(op); break;
+      case "format": this.applyFormat(op); break;
     }
   }
 
@@ -117,28 +105,23 @@ export class RGA {
 
     const newNode: RGANode = { id: op.id, char: op.char ?? "", deleted: false, leftId };
 
-    // RGA ordering rule with proper descendant skipping:
-    // Scan right from leftPos+1. For nodes sharing our leftId (siblings):
-    //   - If candidate has higher priority (candidate >= op), skip it AND all its descendants.
-    //   - If candidate has lower priority (candidate < op), stop — insert here.
-    // Descendants are nodes whose leftId != our leftId that follow a sibling.
+    // RGA ordering: scan right from leftPos+1.
+    // For same-leftId siblings: if candidate has higher/equal priority, skip it
+    // and all its descendants. If lower priority, insert here.
     let insertAt = leftPos + 1;
     while (insertAt < this.nodes.length) {
       const candidate = this.nodes[insertAt];
       if (idEqual(candidate.leftId, leftId)) {
-        // Same parent — direct sibling comparison
         if (idLess(candidate.id, op.id)) {
           // Our node has higher priority — insert here
           break;
         }
         // candidate has higher or equal priority — skip it and its descendants
         insertAt++;
-        // Skip all descendants (nodes whose leftId != our leftId)
         while (insertAt < this.nodes.length && !idEqual(this.nodes[insertAt].leftId, leftId)) {
           insertAt++;
         }
       } else {
-        // Shouldn't normally reach here due to descendant skipping above, but stop if we do
         break;
       }
     }
@@ -149,7 +132,7 @@ export class RGA {
 
   private applyDelete(op: Op): void {
     const node = this.index.get(this.key(op.id));
-    if (!node) return; // not yet received — in production: buffer
+    if (!node) return;
     node.deleted = true;
   }
 
@@ -158,42 +141,37 @@ export class RGA {
     if (!node) return;
 
     const prevClock = node.attrClock ?? 0;
-    const prevSite = node.attrSite ?? "";
+    const prevSite  = node.attrSite  ?? "";
+    const newClock  = op.authClock   ?? 0;
+    const newSite   = op.authSite    ?? "";
 
     // LWW: keep whichever has higher (clock, site)
-    const newClock = op.authClock ?? 0;
-    const newSite = op.authSite ?? "";
     const prevID: NodeID = { site: prevSite, clock: prevClock };
-    const newID: NodeID = { site: newSite, clock: newClock };
+    const newID:  NodeID = { site: newSite,  clock: newClock  };
+    if (idLess(newID, prevID)) return; // old wins — discard
 
-    if (idLess(newID, prevID)) return; // old wins
-
-    // Replace attrs entirely — the sender is responsible for including
-    // all desired attrs in the op. This avoids stale attrs accumulating.
-    node.attrs = op.attrs ?? {};
+    node.attrs     = op.attrs ?? {};
     node.attrClock = newClock;
-    node.attrSite = newSite;
+    node.attrSite  = newSite;
   }
 
   // ---- Merge ----------------------------------------------------------
 
   /**
-   * Merge integrates a batch of ops (e.g. a full snapshot or offline queue).
-   * Inserts are sorted by clock ascending to respect causal order.
+   * Integrate a batch of ops. Inserts sorted by clock ascending (causal order).
+   * Commutative and associative: merge(A,B) == merge(B,A).
    */
   merge(ops: Op[]): void {
     const inserts = ops
       .filter((o) => o.type === "insert")
       .sort((a, b) => a.id.clock - b.id.clock);
     const others = ops.filter((o) => o.type !== "insert");
-
     for (const op of inserts) this.apply(op);
-    for (const op of others) this.apply(op);
+    for (const op of others)  this.apply(op);
   }
 
   // ---- Snapshot -------------------------------------------------------
 
-  /** Returns ops sufficient to reconstruct current state (for sync). */
   snapshot(): Op[] {
     const ops: Op[] = [];
     for (let i = 1; i < this.nodes.length; i++) {
@@ -202,7 +180,7 @@ export class RGA {
       if (n.deleted) {
         ops.push({ type: "delete", id: n.id });
       }
-      if (n.attrs && n.attrClock !== undefined) {
+      if (n.attrs !== undefined && n.attrClock !== undefined) {
         ops.push({
           type: "format",
           id: n.id,
@@ -217,20 +195,20 @@ export class RGA {
 
   // ---- Text / Slate bridge -------------------------------------------
 
-  /** Returns visible characters as a plain string. */
+  /** Visible text including \n block separators (matches slateToPlainText). */
   text(): string {
     return this.nodes
-      .filter((n) => !n.deleted && n.char)
+      .filter((n) => !n.deleted && n.char !== "")
       .map((n) => n.char)
       .join("");
   }
 
-  /** Returns the list of visible nodes (excluding the sentinel root). */
+  /** Visible nodes excluding the sentinel root. */
   visibleNodes(): RGANode[] {
     return this.nodes.filter((n) => !n.deleted && n.char !== "");
   }
 
-  /** Returns the visible position (0-indexed) for a given node ID, or -1. */
+  /** Visible position (0-indexed) for a node ID, or -1 if deleted/missing. */
   visiblePos(id: NodeID): number {
     let pos = 0;
     for (const n of this.nodes) {
@@ -240,7 +218,7 @@ export class RGA {
     return -1;
   }
 
-  /** Returns the node ID at a given visible position. */
+  /** Node ID at visible position, or null. */
   idAtPos(pos: number): NodeID | null {
     let cur = 0;
     for (const n of this.nodes) {
@@ -251,7 +229,10 @@ export class RGA {
     return null;
   }
 
-  /** Returns the ID of the node immediately to the left of visible position. */
+  /**
+   * The authored left-neighbour ID for a character to be inserted at
+   * visible position `pos`. Counts ALL visible nodes including \n.
+   */
   leftIdOf(pos: number): NodeID {
     if (pos === 0) return ZERO_ID;
     let cur = 0;
@@ -265,7 +246,6 @@ export class RGA {
     return lastVisible;
   }
 
-  /** Returns the raw nodes array length (for debugging). */
   get length(): number {
     return this.nodes.length;
   }
