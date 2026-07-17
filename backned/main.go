@@ -15,10 +15,9 @@ var upgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
 	WriteBufferSize: 4096,
 	CheckOrigin: func(r *http.Request) bool {
-		// In production set FRONTEND_ORIGIN to restrict; empty = allow all.
 		allowed := os.Getenv("FRONTEND_ORIGIN")
 		if allowed == "" {
-			return true // dev: accept all origins
+			return true 
 		}
 		origin := r.Header.Get("Origin")
 		for _, o := range strings.Split(allowed, ",") {
@@ -69,18 +68,15 @@ func main() {
 
 	mux := http.NewServeMux()
 
-	// Health check
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("ok"))
 	})
 
-	// WebSocket endpoint
 	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
 		serveWS(hub, w, r)
 	})
 
-	// CORS middleware
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 		if origin != "" {

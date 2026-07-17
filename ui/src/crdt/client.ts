@@ -1,209 +1,179 @@
-/**
- * WebSocket client for the collaborative editor.
- *
- * Handles:
- *  - Connection / reconnection with exponential back-off
- *  - Offline op queuing — ops generated while disconnected are stored locally
- *    and flushed on reconnect, then merged with the server's current snapshot
- *  - Message routing to registered handlers
- */
-
 import type { Op, NodeID } from "./rga";
 
-// ---- Types ------------------------------------------------------------
-
-export type MessageType =
-  | "op"
-  | "sync"
-  | "cursor"
-  | "presence"
-  | "welcome";
+export type MessageType = "op" | "sync" | "cursor" | "presence" | "welcome";
 
 export interface Envelope {
-  type: MessageType;
-  payload: unknown;
+   type: MessageType;
+   payload: unknown;
 }
 
 export interface WelcomePayload {
-  siteId: string;
-  color: string;
-  snapshot: Op[];
+   siteId: string;
+   color: string;
+   snapshot: Op[];
 }
 
 export interface OpPayload {
-  siteId: string;
-  ops: Op[];
+   siteId: string;
+   ops: Op[];
 }
 
 export interface CursorInfo {
-  siteId: string;
-  name: string;
-  color: string;
-  anchor: number;
-  focus: number;
+   siteId: string;
+   name: string;
+   color: string;
+   anchor: number;
+   focus: number;
 }
 
 export interface PresencePayload {
-  cursors: CursorInfo[];
+   cursors: CursorInfo[];
 }
 
 export type MessageHandler = (envelope: Envelope) => void;
 
-// ---- Client -----------------------------------------------------------
-
 export class CollabClient {
-  private ws: WebSocket | null = null;
-  private url: string;
-  private handlers: MessageHandler[] = [];
-  private offlineQueue: Op[] = [];
-  private reconnectDelay = 1000;
-  private maxReconnectDelay = 30000;
-  private destroyed = false;
+   private ws: WebSocket | null = null;
+   private url: string;
+   private handlers: MessageHandler[] = [];
+   private offlineQueue: Op[] = [];
+   private reconnectDelay = 1000;
+   private maxReconnectDelay = 30000;
+   private destroyed = false;
 
-  /** Our assigned site ID (set on welcome). */
-  siteId = "";
-  color = "";
+   siteId = "";
+   color = "";
 
-  /** Logical clock: monotonically increasing per-site counter. */
-  clock = 0;
+   clock = 0;
 
-  get connected(): boolean {
-    return this.ws?.readyState === WebSocket.OPEN;
-  }
+   get connected(): boolean {
+      return this.ws?.readyState === WebSocket.OPEN;
+   }
 
-  get queueLength(): number {
-    return this.offlineQueue.length;
-  }
+   get queueLength(): number {
+      return this.offlineQueue.length;
+   }
 
-  constructor(url: string) {
-    this.url = url;
-  }
+   constructor(url: string) {
+      this.url = url;
+   }
 
-  // ---- Connection lifecycle -------------------------------------------
-
-  connect(name?: string): void {
-    if (this.destroyed) return;
-    const url = name ? `${this.url}?name=${encodeURIComponent(name)}` : this.url;
-    const ws = new WebSocket(url);
-    this.ws = ws;
-
-    ws.onopen = () => {
-      this.reconnectDelay = 1000;
-      console.log("[collab] connected");
-      // Flush queued ops now that we're back online
-      this.flushQueue();
-    };
-
-    ws.onmessage = (event: MessageEvent) => {
-      try {
-        const envelope = JSON.parse(event.data as string) as Envelope;
-        for (const h of this.handlers) h(envelope);
-      } catch (e) {
-        console.error("[collab] parse error", e);
-      }
-    };
-
-    ws.onclose = () => {
+   connect(name?: string): void {
       if (this.destroyed) return;
-      console.log(`[collab] disconnected, reconnecting in ${this.reconnectDelay}ms`);
-      setTimeout(() => this.connect(name), this.reconnectDelay);
-      this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay);
-    };
+      const url = name
+         ? `${this.url}?name=${encodeURIComponent(name)}`
+         : this.url;
+      const ws = new WebSocket(url);
+      this.ws = ws;
 
-    ws.onerror = (e) => {
-      // CloseEvent or Event — extract a useful message
-      const msg = (e as CloseEvent).reason || (e as ErrorEvent).message || "connection failed";
-      console.error("[collab] ws error:", msg, e);
-    };
-  }
+      ws.onopen = () => {
+         this.reconnectDelay = 1000;
+         console.log("[collab] connected");
+         this.flushQueue();
+      };
 
-  disconnect(): void {
-    this.destroyed = true;
-    if (this.ws) {
-      // Remove handlers before closing to avoid spurious error logs
-      this.ws.onopen = null;
-      this.ws.onclose = null;
-      this.ws.onerror = null;
-      this.ws.onmessage = null;
-      this.ws.close();
-      this.ws = null;
-    }
-  }
+      ws.onmessage = (event: MessageEvent) => {
+         try {
+            const envelope = JSON.parse(event.data as string) as Envelope;
+            for (const h of this.handlers) h(envelope);
+         } catch (e) {
+            console.error("[collab] parse error", e);
+         }
+      };
 
-  // ---- Sending --------------------------------------------------------
+      ws.onclose = () => {
+         if (this.destroyed) return;
+         console.log(
+            `[collab] disconnected, reconnecting in ${this.reconnectDelay}ms`,
+         );
+         setTimeout(() => this.connect(name), this.reconnectDelay);
+         this.reconnectDelay = Math.min(
+            this.reconnectDelay * 2,
+            this.maxReconnectDelay,
+         );
+      };
 
-  /** Send one or more CRDT ops. Queued if offline. */
-  sendOps(ops: Op[]): void {
-    if (!ops.length) return;
+      ws.onerror = (e) => {
+         const msg =
+            (e as CloseEvent).reason ||
+            (e as ErrorEvent).message ||
+            "connection failed";
+         console.error("[collab] ws error:", msg, e);
+      };
+   }
 
-    if (!this.connected) {
-      this.offlineQueue.push(...ops);
-      return;
-    }
+   disconnect(): void {
+      this.destroyed = true;
+      if (this.ws) {
+         this.ws.onopen = null;
+         this.ws.onclose = null;
+         this.ws.onerror = null;
+         this.ws.onmessage = null;
+         this.ws.close();
+         this.ws = null;
+      }
+   }
 
-    this.send({
-      type: "op",
-      payload: { siteId: this.siteId, ops },
-    });
-  }
+   sendOps(ops: Op[]): void {
+      if (!ops.length) return;
 
-  /** Send a cursor update. Fire-and-forget (not queued). */
-  sendCursor(anchor: number, focus: number, name: string): void {
-    if (!this.connected) return;
-    this.send({
-      type: "cursor",
-      payload: {
-        cursor: {
-          siteId: this.siteId,
-          name,
-          color: this.color,
-          anchor,
-          focus,
-        },
-      },
-    });
-  }
+      if (!this.connected) {
+         this.offlineQueue.push(...ops);
+         return;
+      }
 
-  // ---- Handlers -------------------------------------------------------
+      this.send({
+         type: "op",
+         payload: { siteId: this.siteId, ops },
+      });
+   }
 
-  onMessage(handler: MessageHandler): () => void {
-    this.handlers.push(handler);
-    return () => {
-      this.handlers = this.handlers.filter((h) => h !== handler);
-    };
-  }
+   sendCursor(anchor: number, focus: number, name: string): void {
+      if (!this.connected) return;
+      this.send({
+         type: "cursor",
+         payload: {
+            cursor: {
+               siteId: this.siteId,
+               name,
+               color: this.color,
+               anchor,
+               focus,
+            },
+         },
+      });
+   }
 
-  // ---- Offline queue --------------------------------------------------
+   onMessage(handler: MessageHandler): () => void {
+      this.handlers.push(handler);
+      return () => {
+         this.handlers = this.handlers.filter((h) => h !== handler);
+      };
+   }
 
-  /** Returns the current offline queue and clears it. */
-  drainQueue(): Op[] {
-    const q = this.offlineQueue;
-    this.offlineQueue = [];
-    return q;
-  }
+   drainQueue(): Op[] {
+      const q = this.offlineQueue;
+      this.offlineQueue = [];
+      return q;
+   }
 
-  private flushQueue(): void {
-    if (!this.offlineQueue.length) return;
-    const q = this.drainQueue();
-    console.log(`[collab] flushing ${q.length} queued ops`);
-    this.sendOps(q);
-  }
+   private flushQueue(): void {
+      if (!this.offlineQueue.length) return;
+      const q = this.drainQueue();
+      console.log(`[collab] flushing ${q.length} queued ops`);
+      this.sendOps(q);
+   }
 
-  // ---- Clock ----------------------------------------------------------
+   tick(): number {
+      return ++this.clock;
+   }
 
-  /** Advance clock and return new value. */
-  tick(): number {
-    return ++this.clock;
-  }
-
-  // ---- Internal -------------------------------------------------------
-
-  private send(envelope: Envelope): void {
-    if (!this.connected) return;
-    try {
-      this.ws!.send(JSON.stringify(envelope));
-    } catch (e) {
-      console.error("[collab] send error", e);
-    }
-  }
+   private send(envelope: Envelope): void {
+      if (!this.connected) return;
+      try {
+         this.ws!.send(JSON.stringify(envelope));
+      } catch (e) {
+         console.error("[collab] send error", e);
+      }
+   }
 }

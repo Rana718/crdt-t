@@ -9,61 +9,47 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// ---- Presence ---------------------------------------------------------
-
-// Cursor represents a user's current cursor/selection in the document.
 type Cursor struct {
 	SiteID string `json:"siteId"`
 	Name   string `json:"name"`
 	Color  string `json:"color"`
-	// Position as index into visible character sequence
-	Anchor int `json:"anchor"`
-	Focus  int `json:"focus"`
+	Anchor int    `json:"anchor"`
+	Focus  int    `json:"focus"`
 }
 
-// ---- Messages ---------------------------------------------------------
-
-// MessageType identifies WebSocket message categories.
 type MessageType string
 
 const (
-	MsgOp       MessageType = "op"       // CRDT operation(s)
-	MsgSync     MessageType = "sync"     // full snapshot (sent on join)
-	MsgCursor   MessageType = "cursor"   // cursor position update
-	MsgPresence MessageType = "presence" // full presence list
-	MsgWelcome  MessageType = "welcome"  // server→client: your siteId
+	MsgOp       MessageType = "op"
+	MsgSync     MessageType = "sync"
+	MsgCursor   MessageType = "cursor"
+	MsgPresence MessageType = "presence"
+	MsgWelcome  MessageType = "welcome"
 )
 
-// Message is the envelope for all WebSocket frames.
 type Message struct {
 	Type    MessageType     `json:"type"`
 	Payload json.RawMessage `json:"payload"`
 }
 
-// WelcomePayload is sent to a new client with its assigned SiteID.
 type WelcomePayload struct {
 	SiteID   string            `json:"siteId"`
 	Color    string            `json:"color"`
-	Snapshot []json.RawMessage `json:"snapshot"` // current doc state as raw op JSON
+	Snapshot []json.RawMessage `json:"snapshot"`
 }
 
-// OpPayload wraps one or more ops plus the sender's site.
 type OpPayload struct {
 	SiteID string            `json:"siteId"`
 	Ops    []json.RawMessage `json:"ops"`
 }
 
-// CursorPayload wraps a cursor update.
 type CursorPayload struct {
 	Cursor Cursor `json:"cursor"`
 }
 
-// PresencePayload lists all connected users' cursors.
 type PresencePayload struct {
 	Cursors []Cursor `json:"cursors"`
 }
-
-// ---- Client -----------------------------------------------------------
 
 type Client struct {
 	hub    *Hub
@@ -124,14 +110,11 @@ func (c *Client) readPump() {
 	}
 }
 
-// ---- Hub --------------------------------------------------------------
-
 type inboundMsg struct {
 	client *Client
 	data   []byte
 }
 
-// Hub manages connected clients and the shared operation log.
 type Hub struct {
 	mu         sync.RWMutex
 	clients    map[*Client]struct{}
@@ -139,7 +122,6 @@ type Hub struct {
 	unregister chan *Client
 	inbound    chan inboundMsg
 
-	// Append-only log of all ops (used to bring new clients up to speed)
 	opLog []json.RawMessage
 }
 
@@ -178,7 +160,6 @@ func (h *Hub) run() {
 			}
 			h.mu.Unlock()
 
-			// Send welcome + snapshot
 			welcome := WelcomePayload{
 				SiteID:   c.siteID,
 				Color:    c.color,
@@ -186,12 +167,10 @@ func (h *Hub) run() {
 			}
 			h.sendTo(c, MsgWelcome, welcome)
 
-			// Set initial cursor name
 			c.cursor.Name = c.name
 			c.cursor.Color = c.color
 			c.cursor.SiteID = c.siteID
 
-			// Broadcast updated presence list
 			h.broadcastPresence()
 
 		case c := <-h.unregister:
@@ -221,16 +200,13 @@ func (h *Hub) handleInbound(msg inboundMsg) {
 			log.Printf("bad op payload: %v", err)
 			return
 		}
-		// Append each raw op to the log
 		h.mu.Lock()
 		for _, rawOp := range payload.Ops {
-			// Make a copy to avoid aliasing
 			cp := make(json.RawMessage, len(rawOp))
 			copy(cp, rawOp)
 			h.opLog = append(h.opLog, cp)
 		}
 		h.mu.Unlock()
-		// Relay to all other clients
 		h.broadcastExcept(msg.client, MsgOp, payload)
 
 	case MsgCursor:
@@ -255,7 +231,6 @@ func (h *Hub) sendTo(c *Client, t MessageType, payload any) {
 	select {
 	case c.send <- msg:
 	default:
-		// slow client: drop
 	}
 }
 
